@@ -1,0 +1,17 @@
+[project]
+name = "comfyui-runbare"
+version = "0.1.0"
+description = "Open-source ComfyUI acceleration and local/remote LLM nodes for runbare (https://runbare.dev)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Homepage = "https://runbare.dev"
+Repository = "https://github.com/tlpinney/ComfyUI-runbare"
+
+[tool.comfy]
+PublisherId = "runbare"
+DisplayName = "ComfyUI-runbare"
+Icon = ""
