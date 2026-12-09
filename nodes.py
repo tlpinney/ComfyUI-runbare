@@ -11,6 +11,7 @@ import torch
 import torch.nn as nn
 
 from .backend import BACKEND
+from .scheduler import RunbareBatchGuard
 
 logger = logging.getLogger("ComfyUI-runbare")
 
@@ -173,14 +174,58 @@ class RunbareStats:
         return ("\n".join(lines),)
 
 
+class RunbareBatchYieldNode:
+    """Attach cooperative streaming/benchmark yielding to a ComfyUI MODEL."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "base_url": ("STRING", {"default": "http://127.0.0.1:8080"}),
+                "enabled": ("BOOLEAN", {"default": True}),
+            },
+            "optional": {
+                "poll_interval_ms": ("INT", {"default": 250, "min": 50, "max": 2000}),
+            },
+        }
+
+    RETURN_TYPES = ("MODEL", "STRING")
+    RETURN_NAMES = ("model", "status")
+    FUNCTION = "attach"
+    CATEGORY = "runbare"
+
+    def attach(self, model, base_url: str, enabled: bool, poll_interval_ms: int = 250):
+        if not enabled:
+            return (model, "batch guard disabled")
+        guard = RunbareBatchGuard(
+            base_url=base_url,
+            poll_interval=poll_interval_ms / 1000.0,
+        )
+        m = model.clone()
+        step_counter = [0]
+
+        def _unet_wrapper(apply_model, params):
+            step_counter[0] += 1
+            guard.check_and_yield(detail=f"denoise_step={step_counter[0]}")
+            return apply_model(params["input"], params["timestep"], **params["c"])
+
+        if hasattr(m, "set_model_unet_function_wrapper"):
+            m.set_model_unet_function_wrapper(_unet_wrapper)
+            return (m, f"attached to {guard.base_url} (worker={guard.worker_id})")
+        return (m, "model does not expose set_model_unet_function_wrapper")
+
+
 NODE_CLASS_MAPPINGS = {
     "RunbareAccelerateModel": RunbareAccelerateModel,
+    "RunbareBatchYield": RunbareBatchYieldNode,
     "RunbareLLMChat": RunbareLLMChat,
     "RunbareStats": RunbareStats,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "RunbareAccelerateModel": "runbare: Accelerate Model (FP8 + RMSNorm)",
+    "RunbareBatchYield": "runbare: Batch Yield & Benchmark Guard",
     "RunbareLLMChat": "runbare: Local/Remote LLM Chat",
     "RunbareStats": "runbare: Live Telemetry",
 }
