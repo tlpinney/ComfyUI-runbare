@@ -72,6 +72,7 @@ class RunbareNativeBackend:
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and w.dtype == torch.bfloat16
+            and x.shape[-1] >= 512
             and x.shape[-1] % 8 == 0
         ):
             orig_shape = x.shape
@@ -204,6 +205,7 @@ def install_auto_accelerate_hook() -> bool:
             and weight.ndim == 1
             and len(normalized_shape) == 1
             and normalized_shape[0] == input.shape[-1]
+            and input.shape[-1] >= 512
             and input.shape[-1] % 8 == 0
         ):
             orig_shape = input.shape
@@ -226,6 +228,57 @@ def install_auto_accelerate_hook() -> bool:
 
     _runbare_rms_norm._runbare_auto_accel = True  # type: ignore[attr-defined]
     F.rms_norm = _runbare_rms_norm  # type: ignore[assignment]
+
+    # Also accelerate unscaled FP8 weights on `comfy.ops.manual_cast.Linear`
+    # (e.g. `qwen_image_2512_fp8_e4m3fn`, `wan2.1_i2v_480p_14B_fp8_e4m3fn`),
+    # where ComfyUI otherwise dequantizes FP8->BF16 on every forward pass.
+    # Strictly leaves `fp8_ops.Linear` (which already uses `torch._scaled_mm`),
+    # LoRA-patched layers (`weight_function`/`bias_function`), and offloaded weights untouched.
+    fp8_hooked = False
+    try:
+        import comfy.ops as _comfy_ops  # type: ignore
+
+        mc_linear = getattr(getattr(_comfy_ops, "manual_cast", None), "Linear", None)
+        if mc_linear is not None and not getattr(mc_linear.forward_comfy_cast_weights, "_runbare_auto_accel", False):
+            orig_mc_fwd = mc_linear.forward_comfy_cast_weights
+            one_scales: dict[int, torch.Tensor] = {}
+
+            def _runbare_mc_fp8_forward(self, input: torch.Tensor):
+                w = getattr(self, "weight", None)
+                if (
+                    type(self) is mc_linear
+                    and w is not None
+                    and w.is_cuda
+                    and w.dtype == torch.float8_e4m3fn
+                    and input.is_cuda
+                    and input.dtype == torch.bfloat16
+                    and not getattr(self, "weight_function", None)
+                    and not getattr(self, "bias_function", None)
+                    and getattr(self, "scale_weight", None) is None
+                ):
+                    b = getattr(self, "bias", None)
+                    if b is None or b.is_cuda:
+                        K = input.shape[-1]
+                        N = w.shape[0]
+                        M = input.numel() // max(1, K)
+                        if K % 16 == 0 and N % 16 == 0 and M >= 16:
+                            dev_idx = input.device.index or 0
+                            sc = one_scales.get(dev_idx)
+                            if sc is None:
+                                sc = torch.ones((1,), device=input.device, dtype=torch.float32)
+                                one_scales[dev_idx] = sc
+                            return BACKEND.fp8_linear(input, w, sc, b)
+                return orig_mc_fwd(self, input)
+
+            _runbare_mc_fp8_forward._runbare_auto_accel = True  # type: ignore[attr-defined]
+            mc_linear.forward_comfy_cast_weights = _runbare_mc_fp8_forward  # type: ignore[method-assign]
+            fp8_hooked = True
+    except Exception:
+        pass
+
     _AUTO_ACCEL_INSTALLED = True
-    logger.info("[ComfyUI-runbare] Installed global auto-accelerate hook (BF16 RMSNorm)")
+    logger.info(
+        "[ComfyUI-runbare] Installed global auto-accelerate hook (BF16 RMSNorm D>=512, unscaled_fp8=%s)",
+        fp8_hooked,
+    )
     return True
