@@ -1,6 +1,6 @@
 # ComfyUI-runbare
 
-Open-source (MIT) ComfyUI custom nodes for [**runbare**](https://runbare.dev):
+Open-source (MIT / Apache-2.0) ComfyUI custom nodes for [**runbare**](https://runbare.dev):
 
 1. **`runbare: Accelerate Model (FP8 + RMSNorm)`** — Drop between `UNETLoader` and `KSampler` to accelerate FP8 DiT models (`Qwen-Image-Edit-2511`, Flux, Wan, LTX) via the optional native `runbare` CUDA backend (`libcomfy_runbare.so`) or PyTorch fallbacks, plus optional `torch.compile`.
 2. **`runbare: Local/Remote LLM Chat`** — Call any local or Tailscale `bared` OpenAI endpoint (`http://127.0.0.1:8080/v1`) right inside a ComfyUI workflow for prompt rewriting, vision/edit instructions, or structured captions.
@@ -39,4 +39,4 @@ chmod +x build.sh && ./build.sh
 
 ## License
 
-MIT
+Dual-licensed under **MIT** or **Apache-2.0** (`LICENSE-MIT` / `LICENSE-APACHE`).

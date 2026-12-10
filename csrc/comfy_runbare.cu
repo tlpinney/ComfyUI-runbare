@@ -1,5 +1,5 @@
 // csrc/comfy_runbare.cu — Standard CUDA C++ FP8 Tensor Core + fused RMSNorm/AdaLN backend
-// for ComfyUI-runbare (MIT License, https://runbare.dev).
+// for ComfyUI-runbare (MIT OR Apache-2.0, https://runbare.dev).
 //
 // Build locally for your GPU architecture:
 //   ./build.sh
