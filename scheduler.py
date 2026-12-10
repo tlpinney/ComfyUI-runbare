@@ -11,29 +11,51 @@ Coordinates with `bared`'s 3-mode GPU scheduler (`benchmark` > `streaming` > `ba
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import json
+import logging
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
 from typing import Callable, Optional
 
+logger = logging.getLogger("ComfyUI-runbare.scheduler")
+
+
+def _malloc_trim() -> None:
+    """Ask glibc to return freed heap arenas to Linux (crucial on unified memory)."""
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.malloc_trim(0)
+    except Exception:
+        pass
+
 
 def default_unload_comfy_vram() -> None:
-    """Unload all ComfyUI models and flush CUDA cache when running inside ComfyUI."""
+    """Unload all ComfyUI models, flush CUDA cache, and trim host arenas."""
     try:
         import comfy.model_management as mm  # type: ignore
 
         mm.unload_all_models()
+        if hasattr(mm, "cleanup_models_gc"):
+            mm.cleanup_models_gc()
         mm.soft_empty_cache()
     except Exception:
-        try:
-            import torch
+        pass
+    gc.collect()
+    try:
+        import torch
 
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            if hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()
+    except Exception:
+        pass
+    _malloc_trim()
 
 
 class RunbareBatchGuard:
@@ -114,3 +136,89 @@ class RunbareBatchGuard:
 
         self.heartbeat("running", detail)
         return "unloaded" if did_unload else "yielded"
+
+
+_WATCHDOG_LOCK = threading.Lock()
+_WATCHDOG_STARTED = False
+
+
+def _comfy_is_busy() -> bool:
+    """Return True if ComfyUI currently has a running or queued prompt."""
+    try:
+        import server  # type: ignore
+
+        ps = getattr(server, "PromptServer", None)
+        inst = getattr(ps, "instance", None) if ps is not None else None
+        pq = getattr(inst, "prompt_queue", None) if inst is not None else None
+        if pq is not None:
+            running, pending = pq.get_current_queue()
+            return bool(running or pending)
+    except Exception:
+        pass
+    return False
+
+
+def _comfy_has_loaded_models() -> bool:
+    try:
+        import comfy.model_management as mm  # type: ignore
+
+        return bool(getattr(mm, "current_loaded_models", None))
+    except Exception:
+        return False
+
+
+def start_idle_watchdog(
+    base_url: Optional[str] = None,
+    idle_unload_secs: Optional[float] = None,
+    poll_secs: float = 2.0,
+) -> bool:
+    """Start a single background thread that coordinates idle/benchmark VRAM eviction with bared.
+
+    Disabled if `RUNBARE_IDLE_WATCHDOG=0`. Default idle unload is 300s (`RUNBARE_IDLE_UNLOAD_SECS`).
+    """
+    global _WATCHDOG_STARTED
+    if os.environ.get("RUNBARE_IDLE_WATCHDOG", "1").strip() in ("0", "false", "no"):
+        return False
+    with _WATCHDOG_LOCK:
+        if _WATCHDOG_STARTED:
+            return False
+        _WATCHDOG_STARTED = True
+
+    unload_after = (
+        float(idle_unload_secs)
+        if idle_unload_secs is not None
+        else float(os.environ.get("RUNBARE_IDLE_UNLOAD_SECS", "300"))
+    )
+    guard = RunbareBatchGuard(base_url=base_url)
+
+    def _loop() -> None:
+        last_busy = time.monotonic()
+        unloaded = False
+        while True:
+            try:
+                busy = _comfy_is_busy()
+                has_models = _comfy_has_loaded_models()
+                now = time.monotonic()
+                if busy:
+                    last_busy = now
+                    unloaded = False
+                    guard.heartbeat("running", "comfyui_queue_active")
+                else:
+                    st = guard.get_status()
+                    want_bench_evict = bool(st and st.get("should_unload_batch_vram", False))
+                    idle_expired = unload_after > 0 and (now - last_busy) >= unload_after
+                    if (want_bench_evict or idle_expired) and (has_models or not unloaded):
+                        reason = "benchmark_mode" if want_bench_evict else f"idle_{int(now - last_busy)}s"
+                        logger.info("[ComfyUI-runbare] Evicting ComfyUI VRAM (%s)", reason)
+                        default_unload_comfy_vram()
+                        unloaded = True
+                        guard.heartbeat("unloaded", reason)
+                    else:
+                        guard.heartbeat("unloaded" if unloaded else "idle", "comfyui_idle")
+            except Exception:
+                pass
+            time.sleep(poll_secs)
+
+    t = threading.Thread(target=_loop, name="runbare-comfy-watchdog", daemon=True)
+    t.start()
+    return True
