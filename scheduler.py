@@ -172,23 +172,33 @@ def start_idle_watchdog(
     idle_unload_secs: Optional[float] = None,
     poll_secs: float = 2.0,
 ) -> bool:
-    """Start a single background thread that coordinates idle/benchmark VRAM eviction with bared.
+    """Start a single background thread that coordinates queue heartbeats and
+    idle/benchmark VRAM eviction with bared.
 
-    Disabled if `RUNBARE_IDLE_WATCHDOG=0`. Default idle unload is 300s (`RUNBARE_IDLE_UNLOAD_SECS`).
+    - `RUNBARE_SCHEDULER_ENABLED=0` disables the background thread completely.
+    - `RUNBARE_IDLE_WATCHDOG=0` or `RUNBARE_IDLE_UNLOAD_SECS=0` disables ComfyUI's
+      internal idle VRAM unload (e.g. when `bared` manages process shutdown), while
+      keeping queue `running`/`idle` heartbeats and `benchmark` VRAM eviction active.
     """
     global _WATCHDOG_STARTED
-    if os.environ.get("RUNBARE_IDLE_WATCHDOG", "1").strip() in ("0", "false", "no"):
+    if os.environ.get("RUNBARE_SCHEDULER_ENABLED", "1").strip().lower() in ("0", "false", "no"):
         return False
     with _WATCHDOG_LOCK:
         if _WATCHDOG_STARTED:
             return False
         _WATCHDOG_STARTED = True
 
-    unload_after = (
-        float(idle_unload_secs)
-        if idle_unload_secs is not None
-        else float(os.environ.get("RUNBARE_IDLE_UNLOAD_SECS", "300"))
+    idle_watchdog_disabled = os.environ.get("RUNBARE_IDLE_WATCHDOG", "1").strip().lower() in (
+        "0",
+        "false",
+        "no",
     )
+    if idle_unload_secs is not None:
+        unload_after = float(idle_unload_secs)
+    elif idle_watchdog_disabled:
+        unload_after = 0.0
+    else:
+        unload_after = float(os.environ.get("RUNBARE_IDLE_UNLOAD_SECS", "300"))
     guard = RunbareBatchGuard(base_url=base_url)
 
     def _loop() -> None:
@@ -222,3 +232,71 @@ def start_idle_watchdog(
     t = threading.Thread(target=_loop, name="runbare-comfy-watchdog", daemon=True)
     t.start()
     return True
+
+
+_AUTO_YIELD_LOCK = threading.Lock()
+_AUTO_YIELD_INSTALLED = False
+
+
+def install_auto_yield_hook(
+    base_url: Optional[str] = None,
+    sample_module: Optional[object] = None,
+    guard: Optional[RunbareBatchGuard] = None,
+) -> bool:
+    """Wrap ComfyUI's `comfy.sample.sample` and `sample_custom` so every workflow
+    automatically reports `batch` mode to `bared` and yields cleanly between
+    denoising steps when interactive streaming or benchmark leases arrive.
+
+    Enabled by default (`RUNBARE_AUTO_YIELD=1`).
+    """
+    global _AUTO_YIELD_INSTALLED
+    if sample_module is None:
+        if os.environ.get("RUNBARE_AUTO_YIELD", "1").strip().lower() in ("0", "false", "no"):
+            return False
+        with _AUTO_YIELD_LOCK:
+            if _AUTO_YIELD_INSTALLED:
+                return False
+            try:
+                import comfy.sample as _cs  # type: ignore
+            except Exception:
+                return False
+            sample_module = _cs
+            _AUTO_YIELD_INSTALLED = True
+
+    active_guard = guard or RunbareBatchGuard(base_url=base_url)
+
+    def _wrap_sampler(orig_fn):
+        if getattr(orig_fn, "_runbare_auto_yield", False):
+            return orig_fn
+
+        def _wrapped(*args, **kwargs):
+            active_guard.check_and_yield("sample_start")
+            orig_cb = kwargs.get("callback")
+
+            def _cb(step, x0, x, total_steps):
+                active_guard.check_and_yield(f"step={step + 1}/{total_steps}")
+                if orig_cb is not None:
+                    return orig_cb(step, x0, x, total_steps)
+                return None
+
+            kwargs["callback"] = _cb
+            try:
+                return orig_fn(*args, **kwargs)
+            finally:
+                active_guard.heartbeat(
+                    "running" if _comfy_is_busy() else "idle",
+                    "sample_done",
+                )
+
+        _wrapped._runbare_auto_yield = True  # type: ignore[attr-defined]
+        return _wrapped
+
+    patched_any = False
+    for fn_name in ("sample", "sample_custom"):
+        fn = getattr(sample_module, fn_name, None)
+        if callable(fn):
+            setattr(sample_module, fn_name, _wrap_sampler(fn))
+            patched_any = True
+    if patched_any:
+        logger.info("[ComfyUI-runbare] Installed global step-boundary auto-yield hook")
+    return patched_any
