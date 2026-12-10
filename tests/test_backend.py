@@ -40,6 +40,15 @@ def test_node_mappings_and_accelerate():
     x = torch.randn(4, 32, dtype=torch.bfloat16)
     y = out_patcher.model.diffusion_model(x)
     assert y.shape == (4, 64) and y.dtype == torch.bfloat16
+
+    # Non-scalar FP8 scale_weight must be skipped cleanly (never crash on reshape(1))
+    lin_blk = nn.Linear(32, 64, bias=False)
+    lin_blk.weight = nn.Parameter(torch.randn(64, 32).to(torch.float8_e4m3fn), requires_grad=False)
+    lin_blk.scale_weight = torch.ones((64, 1), dtype=torch.float32)
+    p2 = _DummyPatcher(nn.Sequential(lin_blk))
+    node.accelerate(p2, fp8_tensor_cores=True, fused_rmsnorm=True, torch_compile="none")
+    assert not getattr(lin_blk, "_runbare_patched", False)
+
     print("OK: RunbareAccelerateModel smoke test passed!")
 
 

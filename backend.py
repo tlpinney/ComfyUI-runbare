@@ -132,8 +132,10 @@ class RunbareNativeBackend:
         if (
             self.lib is not None
             and x.is_cuda
+            and w_fp8.is_cuda
             and x.dtype == torch.bfloat16
             and w_fp8.dtype == torch.float8_e4m3fn
+            and w_scale.numel() == 1
             and K % 16 == 0
             and N % 16 == 0
             and M >= 16
@@ -160,3 +162,70 @@ class RunbareNativeBackend:
 
 
 BACKEND = RunbareNativeBackend()
+
+_ORIG_F_RMS_NORM = None
+_AUTO_ACCEL_INSTALLED = False
+
+
+def install_auto_accelerate_hook() -> bool:
+    """Safely auto-patch `torch.nn.functional.rms_norm` globally to use our
+    async BF16 CUDA RMSNorm kernel when eligible, with transparent fallback to
+    stock PyTorch for all other dtypes, CPU/offloaded tensors, or `weight=None`.
+
+    Because `comfy.ops.RMSNorm` resolves LoRA `weight_function` patches and
+    weight casts before invoking `F.rms_norm`, this hook is LoRA-safe and
+    offload-safe across Flux, Qwen-Image-Edit, Wan, and SDXL.
+
+    Enabled by default (`RUNBARE_AUTO_ACCEL=1`); set `RUNBARE_AUTO_ACCEL=0` to disable.
+    """
+    global _ORIG_F_RMS_NORM, _AUTO_ACCEL_INSTALLED
+    if _AUTO_ACCEL_INSTALLED:
+        return False
+    if os.environ.get("RUNBARE_AUTO_ACCEL", "1").strip().lower() in ("0", "false", "no"):
+        return False
+    if not BACKEND.available or not hasattr(F, "rms_norm"):
+        return False
+
+    _ORIG_F_RMS_NORM = F.rms_norm
+    orig_rms_norm = _ORIG_F_RMS_NORM
+
+    def _runbare_rms_norm(
+        input: torch.Tensor,
+        normalized_shape,
+        weight: Optional[torch.Tensor] = None,
+        eps: Optional[float] = None,
+    ) -> torch.Tensor:
+        if (
+            weight is not None
+            and input.is_cuda
+            and weight.is_cuda
+            and input.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+            and weight.ndim == 1
+            and len(normalized_shape) == 1
+            and normalized_shape[0] == input.shape[-1]
+            and input.shape[-1] % 8 == 0
+        ):
+            orig_shape = input.shape
+            x2d = input.contiguous().view(-1, orig_shape[-1])
+            w1d = weight.contiguous()
+            out = torch.empty_like(x2d)
+            eff_eps = float(eps) if eps is not None else float(torch.finfo(input.dtype).eps)
+            stream = torch.cuda.current_stream(input.device).cuda_stream
+            BACKEND.lib.runbare_rmsnorm_bf16(
+                x2d.data_ptr(),
+                w1d.data_ptr(),
+                out.data_ptr(),
+                x2d.shape[0],
+                x2d.shape[1],
+                eff_eps,
+                stream,
+            )
+            return out.view(orig_shape)
+        return orig_rms_norm(input, normalized_shape, weight, eps)
+
+    _runbare_rms_norm._runbare_auto_accel = True  # type: ignore[attr-defined]
+    F.rms_norm = _runbare_rms_norm  # type: ignore[assignment]
+    _AUTO_ACCEL_INSTALLED = True
+    logger.info("[ComfyUI-runbare] Installed global auto-accelerate hook (BF16 RMSNorm)")
+    return True
