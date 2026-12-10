@@ -37,7 +37,8 @@ def _patch_fp8_linears_and_norms(root: nn.Module, use_fp8: bool, use_rmsnorm: bo
                 patched += 1
         elif use_rmsnorm and module.__class__.__name__ == "RMSNorm":
             w = getattr(module, "weight", None)
-            eps = float(getattr(module, "eps", 1e-6))
+            raw_eps = getattr(module, "eps", None)
+            eps = float(raw_eps) if raw_eps is not None else 1e-6
             if isinstance(w, torch.Tensor) and not getattr(module, "_runbare_patched", False):
                 def _make_rms_forward(mod: nn.Module, e: float):
                     def _fwd(x: torch.Tensor) -> torch.Tensor:

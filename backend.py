@@ -66,16 +66,17 @@ class RunbareNativeBackend:
         return self.lib is not None
 
     def rmsnorm(self, x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+        w = weight.to(device=x.device, dtype=x.dtype) if (weight.dtype != x.dtype or weight.device != x.device) else weight
         if (
             self.lib is not None
             and x.is_cuda
             and x.dtype == torch.bfloat16
-            and weight.dtype == torch.bfloat16
+            and w.dtype == torch.bfloat16
             and x.shape[-1] % 8 == 0
         ):
             orig_shape = x.shape
             x2d = x.contiguous().view(-1, orig_shape[-1])
-            w1d = weight.contiguous()
+            w1d = w.contiguous()
             out = torch.empty_like(x2d)
             stream = torch.cuda.current_stream(x.device).cuda_stream
             self.lib.runbare_rmsnorm_bf16(
@@ -83,7 +84,7 @@ class RunbareNativeBackend:
                 x2d.shape[0], x2d.shape[1], float(eps), stream,
             )
             return out.view(orig_shape)
-        return F.rms_norm(x, (x.shape[-1],), weight, eps)
+        return F.rms_norm(x, (x.shape[-1],), w, eps)
 
     def adaln_mod(
         self,
