@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
+import types
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from scheduler import RunbareBatchGuard, install_auto_yield_hook
+import scheduler
+from scheduler import RunbareBatchGuard, install_auto_yield_hook, request_prompt_thread_unload
 
 
 class _MockBaredState:
@@ -152,8 +155,99 @@ def test_auto_yield_hook_wraps_sample_and_preserves_callback():
     assert state.heartbeats[-1]["detail"] == "sample_done"
 
 
+def test_prompt_thread_unload_uses_prompt_queue_flags():
+    flags: list[tuple[str, bool]] = []
+
+    class _FakeQueue:
+        def get_current_queue(self):
+            return ([], [])
+
+        def set_flag(self, name, value):
+            flags.append((name, value))
+
+    fake_server = types.ModuleType("server")
+    fake_server.PromptServer = types.SimpleNamespace(
+        instance=types.SimpleNamespace(prompt_queue=_FakeQueue())
+    )
+    prev = sys.modules.get("server")
+    sys.modules["server"] = fake_server
+    try:
+        assert request_prompt_thread_unload(wait_timeout=0.05) is True
+    finally:
+        if prev is None:
+            sys.modules.pop("server", None)
+        else:
+            sys.modules["server"] = prev
+
+    assert ("unload_models", True) in flags
+    assert ("free_memory", True) in flags
+
+
+def test_prompt_thread_unload_http_free_fallback():
+    seen: list[tuple[str, dict]] = []
+
+    class FreeHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(n) if n else b"{}"
+            seen.append((self.path, json.loads(raw.decode("utf-8"))))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), FreeHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    prev = sys.modules.pop("server", None)
+    try:
+        ok = request_prompt_thread_unload(
+            comfy_url=f"http://127.0.0.1:{port}", wait_timeout=0.05
+        )
+    finally:
+        srv.shutdown()
+        if prev is not None:
+            sys.modules["server"] = prev
+
+    assert ok is True
+    assert seen == [("/free", {"unload_models": True, "free_memory": True})]
+
+
+def test_prompt_thread_unload_skips_when_busy():
+    flags: list[tuple[str, bool]] = []
+
+    class _BusyQueue:
+        def get_current_queue(self):
+            return ([("running-job",)], [])
+
+        def set_flag(self, name, value):
+            flags.append((name, value))
+
+    fake_server = types.ModuleType("server")
+    fake_server.PromptServer = types.SimpleNamespace(
+        instance=types.SimpleNamespace(prompt_queue=_BusyQueue())
+    )
+    prev = sys.modules.get("server")
+    sys.modules["server"] = fake_server
+    try:
+        assert request_prompt_thread_unload(wait_timeout=0.05) is False
+    finally:
+        if prev is None:
+            sys.modules.pop("server", None)
+        else:
+            sys.modules["server"] = prev
+
+    assert flags == []
+
+
 if __name__ == "__main__":
     test_streaming_yields_without_unloading_vram()
     test_benchmark_yields_and_unloads_vram_once()
     test_auto_yield_hook_wraps_sample_and_preserves_callback()
+    test_prompt_thread_unload_uses_prompt_queue_flags()
+    test_prompt_thread_unload_http_free_fallback()
+    test_prompt_thread_unload_skips_when_busy()
     print("PASS: ComfyUI-runbare scheduler tests")

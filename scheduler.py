@@ -35,27 +35,108 @@ def _malloc_trim() -> None:
 
 
 def default_unload_comfy_vram() -> None:
-    """Unload all ComfyUI models, flush CUDA cache, and trim host arenas."""
-    try:
-        import comfy.model_management as mm  # type: ignore
+    """Unload all ComfyUI models, flush CUDA cache, and trim host arenas.
 
-        mm.unload_all_models()
-        if hasattr(mm, "cleanup_models_gc"):
-            mm.cleanup_models_gc()
-        mm.soft_empty_cache()
-    except Exception:
-        pass
-    gc.collect()
+    NOTE: This must only be called from ComfyUI's prompt worker thread (under
+    ``torch.inference_mode()``), e.g. from ``RunbareBatchGuard.check_and_yield``
+    during a step-boundary yield. Background threads such as the idle watchdog
+    must use :func:`request_prompt_thread_unload` so ComfyUI executes the unload
+    and ``PromptExecutor.reset()`` on its own prompt thread.
+    """
+    ctx = None
     try:
         import torch
 
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            if hasattr(torch.cuda, "ipc_collect"):
-                torch.cuda.ipc_collect()
+        ctx = torch.inference_mode()
+        ctx.__enter__()
+    except Exception:
+        ctx = None
+    try:
+        try:
+            import comfy.model_management as mm  # type: ignore
+
+            mm.unload_all_models()
+            if hasattr(mm, "cleanup_models_gc"):
+                mm.cleanup_models_gc()
+            mm.soft_empty_cache()
+        except Exception:
+            pass
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                if hasattr(torch.cuda, "ipc_collect"):
+                    torch.cuda.ipc_collect()
+        except Exception:
+            pass
+    finally:
+        if ctx is not None:
+            try:
+                ctx.__exit__(None, None, None)
+            except Exception:
+                pass
+    _malloc_trim()
+
+
+def request_prompt_thread_unload(
+    comfy_url: Optional[str] = None,
+    wait_timeout: float = 10.0,
+    http_timeout: float = 2.0,
+) -> bool:
+    """Request ComfyUI to unload models and clear caches on its prompt thread.
+
+    Uses ``PromptServer.instance.prompt_queue.set_flag(...)`` (the exact same
+    mechanism as ``POST /free`` with ``unload_models=True, free_memory=True``),
+    falling back to an HTTP ``POST /free`` if the in-process queue handle is
+    unavailable. Running the unload on ComfyUI's prompt worker thread avoids
+    cross-thread ``torch.inference_mode()`` tensor corruption (such as
+    ``RuntimeError: Cannot set version_counter for inference tensor`` on
+    subsequent QwenImage reloads) and properly calls ``PromptExecutor.reset()``.
+    """
+    if _comfy_is_busy():
+        return False
+
+    dispatched = False
+    try:
+        import server  # type: ignore
+
+        ps = getattr(server, "PromptServer", None)
+        inst = getattr(ps, "instance", None) if ps is not None else None
+        pq = getattr(inst, "prompt_queue", None) if inst is not None else None
+        if pq is not None and hasattr(pq, "set_flag"):
+            pq.set_flag("unload_models", True)
+            pq.set_flag("free_memory", True)
+            dispatched = True
     except Exception:
         pass
-    _malloc_trim()
+
+    if not dispatched:
+        base = (comfy_url or os.environ.get("RUNBARE_COMFY_URL", "http://127.0.0.1:8188")).rstrip("/")
+        payload = json.dumps({"unload_models": True, "free_memory": True}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base}/free",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=http_timeout) as resp:
+                dispatched = 200 <= getattr(resp, "status", 200) < 300
+        except Exception as exc:
+            logger.warning("[ComfyUI-runbare] Failed to dispatch prompt-thread unload: %s", exc)
+            return False
+
+    deadline = time.monotonic() + max(0.0, float(wait_timeout))
+    while time.monotonic() < deadline:
+        if _comfy_is_busy() or not _comfy_has_loaded_models():
+            break
+        time.sleep(0.1)
+
+    if not _comfy_is_busy():
+        _malloc_trim()
+    return True
 
 
 class RunbareBatchGuard:
@@ -219,10 +300,10 @@ def start_idle_watchdog(
                     idle_expired = unload_after > 0 and (now - last_busy) >= unload_after
                     if (want_bench_evict or idle_expired) and (has_models or not unloaded):
                         reason = "benchmark_mode" if want_bench_evict else f"idle_{int(now - last_busy)}s"
-                        logger.info("[ComfyUI-runbare] Evicting ComfyUI VRAM (%s)", reason)
-                        default_unload_comfy_vram()
-                        unloaded = True
-                        guard.heartbeat("unloaded", reason)
+                        logger.info("[ComfyUI-runbare] Evicting ComfyUI VRAM via prompt thread (%s)", reason)
+                        if request_prompt_thread_unload():
+                            unloaded = True
+                            guard.heartbeat("unloaded", reason)
                     else:
                         guard.heartbeat("unloaded" if unloaded else "idle", "comfyui_idle")
             except Exception:
